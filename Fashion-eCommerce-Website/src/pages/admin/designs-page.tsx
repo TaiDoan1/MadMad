@@ -308,11 +308,24 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
 // POST /api/designs/:id/pdf. Backend up lên Cloudinary, kiểm chứng file tồn
 // tại rồi mới lưu và trả lại bản ghi đã cập nhật (envelope { success, data }).
 // Dùng XHR để báo tiến trình up như luồng cũ.
+// THỬ LẠI KHI MẤT MẠNG (30/11/2026): file lớn (~19,5 MB JSON base64 cho
+// PDF 14,6 MB) gửi từ iPhone qua LTE mất hàng chục giây, mạng rớt 1 nhịp là
+// xhr.onerror bắn ngay. Nên chỉ lỗi mạng mới thử lại, tối đa 3 lần (lần đầu
+// + 2 lần thử lại), mỗi lần tạo XHR mới và gửi lại đúng payload JSON đã có
+// sẵn trong bộ nhớ (không đọc lại file), chờ 1 giây giữa các lần để mạng
+// kịp hồi. Lỗi do backend trả về (onload status 4xx/5xx hoặc message lỗi)
+// thì reject ngay, KHÔNG thử lại. KHÔNG đặt xhr.timeout.
+const PDF_UPLOAD_MAX_ATTEMPTS = 3;
+const PDF_UPLOAD_RETRY_DELAY_MS = 1000;
+const PDF_UPLOAD_NETWORK_ERROR_MESSAGE =
+  "Mất kết nối khi tải file PDF lên. File lớn nên cần mạng ổn định — anh thử lại bằng WiFi nhé.";
+
 function uploadPdfViaBackend(
   designId: string,
   slot: DesignPdfSlot,
   file: File,
   onProgress?: (percent: number) => void,
+  onRetry?: (attempt: number, maxAttempts: number) => void,
 ): Promise<Design> {
   return (async () => {
     const fileDataUrl = await new Promise<string>((resolve, reject) => {
@@ -326,34 +339,61 @@ function uploadPdfViaBackend(
     // MIME trong data URL không đáng tin — ép lại tiền tố PDF, giữ nguyên
     // phần base64. File đã được xác nhận là PDF ở handlePdfFile.
     const normalizedFileDataUrl = `data:application/pdf;base64,${fileDataUrl.slice(fileDataUrl.indexOf(",") + 1)}`;
+    // Payload dựng 1 lần duy nhất, mọi lần thử lại gửi lại đúng chuỗi này.
+    const payload = JSON.stringify({ slot, fileName: file.name, fileDataUrl: normalizedFileDataUrl });
 
-    return new Promise<Design>((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open("POST", `${API_URL}/designs/${designId}/pdf`);
-      xhr.setRequestHeader("Content-Type", "application/json");
-      xhr.setRequestHeader("x-admin-key", getAdminKey());
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable && onProgress) onProgress(Math.round((event.loaded / event.total) * 100));
-      };
-      xhr.onload = () => {
-        try {
-          const res = JSON.parse(xhr.responseText) as {
-            success?: boolean;
-            message?: string;
-            data?: Record<string, unknown>;
+    for (let attempt = 1; attempt <= PDF_UPLOAD_MAX_ATTEMPTS; attempt += 1) {
+      try {
+        return await new Promise<Design>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", `${API_URL}/designs/${designId}/pdf`);
+          xhr.setRequestHeader("Content-Type", "application/json");
+          xhr.setRequestHeader("x-admin-key", getAdminKey());
+          xhr.upload.onprogress = (event) => {
+            if (event.lengthComputable && onProgress) onProgress(Math.round((event.loaded / event.total) * 100));
           };
-          if (xhr.status >= 200 && xhr.status < 300 && res.success && res.data) {
-            resolve(normalizeDesign(res.data));
-          } else {
-            reject(new Error(res.message || "Tải file PDF thất bại."));
-          }
-        } catch {
-          reject(new Error("Tải file PDF thất bại."));
+          xhr.onload = () => {
+            try {
+              const res = JSON.parse(xhr.responseText) as {
+                success?: boolean;
+                message?: string;
+                data?: Record<string, unknown>;
+              };
+              if (xhr.status >= 200 && xhr.status < 300 && res.success && res.data) {
+                resolve(normalizeDesign(res.data));
+              } else {
+                // Lỗi backend: reject ngay, vòng lặp ngoài KHÔNG thử lại.
+                reject(new Error(res.message || "Tải file PDF thất bại."));
+              }
+            } catch {
+              reject(new Error("Tải file PDF thất bại."));
+            }
+          };
+          // Chỉ lỗi mạng mới đánh dấu để thử lại; lỗi backend đi qua onload.
+          xhr.onerror = () => {
+            const error = new Error(PDF_UPLOAD_NETWORK_ERROR_MESSAGE) as Error & { isNetworkError?: boolean };
+            error.isNetworkError = true;
+            reject(error);
+          };
+          xhr.send(payload);
+        });
+      } catch (error) {
+        const isNetworkError =
+          error instanceof Error && (error as Error & { isNetworkError?: boolean }).isNetworkError === true;
+        if (!isNetworkError || attempt >= PDF_UPLOAD_MAX_ATTEMPTS) {
+          // Hết lượt thử mà vẫn lỗi mạng -> message cuối nói rõ nguyên nhân
+          // + cách xử lý; lỗi backend giữ nguyên message của backend.
+          if (isNetworkError) throw new Error(PDF_UPLOAD_NETWORK_ERROR_MESSAGE);
+          throw error;
         }
-      };
-      xhr.onerror = () => reject(new Error("Mất kết nối khi tải file PDF lên."));
-      xhr.send(JSON.stringify({ slot, fileName: file.name, fileDataUrl: normalizedFileDataUrl }));
-    });
+        // Báo ra ngoài lần thử sắp chạy (2, rồi 3), reset % về 0 theo XHR
+        // mới, chờ 1 giây cho mạng hồi rồi mới gửi lại.
+        onRetry?.(attempt + 1, PDF_UPLOAD_MAX_ATTEMPTS);
+        onProgress?.(0);
+        await new Promise((resolve) => setTimeout(resolve, PDF_UPLOAD_RETRY_DELAY_MS));
+      }
+    }
+    throw new Error(PDF_UPLOAD_NETWORK_ERROR_MESSAGE);
   })();
 }
 
@@ -373,6 +413,10 @@ export function AdminDesignsPage() {
   const [isSaving, setIsSaving] = useState(false);
   const [uploadingSlot, setUploadingSlot] = useState<DesignPdfSlot | null>(null);
   const [uploadProgress, setUploadProgress] = useState(0);
+  // Ghi chú khi up PDF bị mất mạng và đang thử lại ("Mất kết nối, đang thử
+  // lại lần X/3…"). Khai báo ở đây, TRƯỚC handlePdfFile dùng nó trong
+  // deps — tránh lỗi TDZ như commit 33911ad.
+  const [uploadNote, setUploadNote] = useState("");
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
   // Modal xem PDF trong trang (PDF.js). viewerPdf giữ URL GỐC trên
@@ -923,9 +967,15 @@ export function AdminDesignsPage() {
       }
       setUploadingSlot(slot);
       setUploadProgress(0);
+      setUploadNote("");
       try {
         // Backend đã lưu file + tính status rồi, chỉ áp dụng bản ghi trả về.
-        const updated = await uploadPdfViaBackend(design.id, slot, file, setUploadProgress);
+        // onRetry: mất mạng thì uploadPdfViaBackend tự thử lại (tối đa 3
+        // lần), mỗi lần báo ra đây để hiện ghi chú; % reset về 0 theo XHR
+        // mới là bình thường, ghi chú giải thích cho người up hiểu.
+        const updated = await uploadPdfViaBackend(design.id, slot, file, setUploadProgress, (attempt, maxAttempts) =>
+          setUploadNote(`Mất kết nối, đang thử lại lần ${attempt}/${maxAttempts}…`),
+        );
         applyDesignUpdate(updated);
         const pdfCount = countPdfs(updated);
         showToast(
@@ -938,6 +988,7 @@ export function AdminDesignsPage() {
       } finally {
         setUploadingSlot(null);
         setUploadProgress(0);
+        setUploadNote("");
       }
     },
     [applyDesignUpdate, showToast],
@@ -1589,6 +1640,7 @@ export function AdminDesignsPage() {
                               <div className="h-full bg-primary transition-all" style={{ width: `${uploadProgress}%` }} />
                             </div>
                             <p className="mt-1 text-xs text-muted-foreground">Đang tải lên… {uploadProgress}%</p>
+                            {uploadNote ? <p className="mt-1 text-xs text-muted-foreground">{uploadNote}</p> : null}
                           </div>
                         )}
                         <input
