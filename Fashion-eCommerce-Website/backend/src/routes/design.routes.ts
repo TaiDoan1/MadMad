@@ -1,4 +1,4 @@
-import { Router } from "express";
+import express, { Router } from "express";
 import { prisma } from "../config/prisma";
 import { requireAdminAuth } from "../utils/auth.middleware";
 import { uploadPdfDataUrl } from "../utils/cloudinary";
@@ -399,47 +399,50 @@ router.put("/:id", requireAdminAuth, async (req, res, next) => {
 });
 
 // POST /api/designs/:id/pdf — Up 1 file PDF cho 1 slot, ĐI QUA BACKEND.
-// Frontend gửi { slot, fileName, fileDataUrl } (data URL base64); backend tự
-// up lên Cloudinary bằng SDK, kiểm chứng secure_url + bytes > 0 rồi MỚI lưu.
-// (Luồng up thẳng từ trình duyệt đã thất bại: Cloudinary trả secure_url nhưng
-// file 0 byte không tồn tại — 404 ở mọi dạng URL — nên không dùng nữa.)
+// Frontend gửi NHỊ PHÂN THÔ: body là bytes PDF (Content-Type:
+// application/pdf), slot + fileName ở query (?slot=...&fileName=...).
+// KHÔNG còn JSON base64 — payload 14,6 MB thay vì 19,5 MB nên 1 request
+// ngắn hơn, đỡ vượt timeout 60 giây của iOS (nguyên nhân "Mất kết nối").
+// Backend tự up lên Cloudinary bằng SDK, kiểm chứng secure_url + bytes > 0
+// rồi MỚI lưu. (Luồng up thẳng từ trình duyệt đã thất bại: Cloudinary trả
+// secure_url nhưng file 0 byte không tồn tại — 404 ở mọi dạng URL — nên
+// không dùng nữa.)
+// Lưu ý: express.json() toàn cục ở app.ts chỉ parse application/json nên
+// không ăn body application/pdf; express.raw() ở cấp route này là parser
+// duy nhất đọc body thành Buffer.
 const MAX_PDF_BYTES = 20 * 1024 * 1024; // 20MB (giới hạn file PDF giải mã)
 const PDF_DATA_URL_PREFIX = "data:application/pdf;base64,";
 
-router.post("/:id/pdf", requireAdminAuth, async (req, res, next) => {
+router.post(
+  "/:id/pdf",
+  express.raw({ type: "application/pdf", limit: "20mb" }),
+  requireAdminAuth,
+  async (req, res, next) => {
   try {
     const existing = await prisma.designSample.findUnique({ where: { id: req.params.id } });
     if (!existing) {
       return res.status(404).json({ success: false, message: "Không tìm thấy mẫu thiết kế" });
     }
 
-    const { slot, fileName, fileDataUrl } = req.body ?? {};
+    // slot + fileName lấy từ query (frontend encodeURIComponent fileName).
+    const slot = typeof req.query.slot === "string" ? req.query.slot : undefined;
+    const fileName = typeof req.query.fileName === "string" ? req.query.fileName : undefined;
 
     if (typeof slot !== "string" || !(PDF_SLOTS as readonly string[]).includes(slot)) {
       return res.status(400).json({ success: false, message: "slot không hợp lệ (front / back / print / full)" });
     }
     const slotKey = slot as PdfSlotKey;
 
-    // iPhone: FileReader.readAsDataURL lấy MIME từ file.type, có thể rỗng
-    // hoặc sai (vd application/octet-stream) dù file thật là .pdf — nên chỉ
-    // yêu cầu đúng dạng data URL base64, không ép tiền tố PDF. Xác nhận thật
-    // sự là PDF ở bước kiểm tra 4 byte đầu "%PDF" bên dưới.
-    const base64MarkerIndex = typeof fileDataUrl === "string" ? fileDataUrl.indexOf(";base64,") : -1;
-    if (
-      typeof fileDataUrl !== "string" ||
-      !fileDataUrl.startsWith("data:") ||
-      base64MarkerIndex === -1
-    ) {
-      return res.status(400).json({ success: false, message: "fileDataUrl phải là data URL base64 của file PDF." });
-    }
-
-    // Giải mã base64 ra Buffer để chặn file rỗng / không phải PDF / quá lớn
-    // TRƯỚC KHI up lên Cloudinary (file iCloud 0 byte trên iPhone là nguyên
-    // nhân gốc của lỗi up "thành công" nhưng file không tồn tại).
-    const base64 = fileDataUrl.slice(base64MarkerIndex + ";base64,".length);
-    const buffer = Buffer.from(base64, "base64");
-    // Chuẩn hóa về đúng MIME PDF để Cloudinary nhận đúng định dạng.
-    const normalizedFileDataUrl = PDF_DATA_URL_PREFIX + base64;
+    // Body nhị phân thô đã được express.raw() đọc thành Buffer. Chặn file
+    // rỗng / không phải PDF / quá lớn TRƯỚC KHI up lên Cloudinary (file
+    // iCloud 0 byte trên iPhone là nguyên nhân gốc của lỗi up "thành công"
+    // nhưng file không tồn tại). Kiểm tra 4 byte đầu "%PDF" để xác nhận
+    // thật sự là PDF (file.type trên iPhone có thể rỗng hoặc sai).
+    const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    // Helper uploadPdfDataUrl vẫn nhận data URL base64 nên dựng lại 1 lần
+    // ở backend (chỉ tốn 1 lần mã hóa base64, thay vì 2 lần giải mã như
+    // luồng JSON base64 cũ); tiền tố ép đúng MIME PDF.
+    const normalizedFileDataUrl = PDF_DATA_URL_PREFIX + buffer.toString("base64");
     if (buffer.length === 0) {
       return res.status(400).json({
         success: false,

@@ -1,7 +1,9 @@
 // Trang Quản trị — Quản lý mẫu thiết kế.
 // Dữ liệu thật từ backend (GET/POST/PUT/DELETE /api/designs, header x-admin-key).
-// File PDF up qua backend (POST /api/designs/:id/pdf, body JSON chứa data URL
-// base64); backend up lên Cloudinary (folder madmad-designs), kiểm chứng file
+// File PDF up qua backend (POST /api/designs/:id/pdf, body là NHỊ PHÂN THÔ
+// application/pdf, slot + fileName ở query; KHÔNG còn base64 JSON — payload
+// 14,6 MB thay vì 19,5 MB nên request ngắn hơn, đỡ vượt timeout 60 giây
+// của iOS); backend up lên Cloudinary (folder madmad-designs), kiểm chứng file
 // tồn tại rồi mới lưu URL về database và trả lại bản ghi đã cập nhật.
 // Xem PDF: render ngay trong trang bằng Mozilla PDF.js nạp động từ CDN
 // (pdfjs-dist 3.11.174), dùng đúng pdf.url gốc trên Cloudinary — KHÔNG thêm
@@ -304,15 +306,19 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-// Up PDF qua backend: đọc file thành data URL base64 rồi POST JSON tới
-// POST /api/designs/:id/pdf. Backend up lên Cloudinary, kiểm chứng file tồn
-// tại rồi mới lưu và trả lại bản ghi đã cập nhật (envelope { success, data }).
-// Dùng XHR để báo tiến trình up như luồng cũ.
-// THỬ LẠI KHI MẤT MẠNG (30/11/2026): file lớn (~19,5 MB JSON base64 cho
-// PDF 14,6 MB) gửi từ iPhone qua LTE mất hàng chục giây, mạng rớt 1 nhịp là
-// xhr.onerror bắn ngay. Nên chỉ lỗi mạng mới thử lại, tối đa 3 lần (lần đầu
-// + 2 lần thử lại), mỗi lần tạo XHR mới và gửi lại đúng payload JSON đã có
-// sẵn trong bộ nhớ (không đọc lại file), chờ 1 giây giữa các lần để mạng
+// Up PDF qua backend: gửi trực tiếp đối tượng File làm body NHỊ PHÂN THÔ
+// (application/pdf) tới POST /api/designs/:id/pdf?slot=...&fileName=....
+// Backend up lên Cloudinary, kiểm chứng file tồn tại rồi mới lưu và trả lại
+// bản ghi đã cập nhật (envelope { success, data }). Dùng XHR để báo tiến
+// trình up như luồng cũ.
+// NHỊ PHÂN THÔ (30/11/2026): bỏ hẳn FileReader.readAsDataURL + base64 JSON
+// (19,5 MB cho PDF 14,6 MB, gửi từ VM đã mất 19,4 giây, từ iPhone dễ vượt
+// timeout 60 giây của iOS -> xhr.onerror -> "Mất kết nối"). Gửi File trực
+// tiếp nên payload chỉ còn 14,6 MB, backend cũng khỏi JSON parse + giải mã
+// base64, 1 request ngắn hơn rõ rệt. slot + fileName đi theo query params.
+// THỬ LẠI KHI MẤT MẠNG (30/11/2026, giữ nguyên): chỉ lỗi mạng mới thử lại,
+// tối đa 3 lần (lần đầu + 2 lần thử lại), mỗi lần tạo XHR mới và gửi lại
+// đúng đối tượng File (không đọc lại file), chờ 1 giây giữa các lần để mạng
 // kịp hồi. Lỗi do backend trả về (onload status 4xx/5xx hoặc message lỗi)
 // thì reject ngay, KHÔNG thử lại. KHÔNG đặt xhr.timeout.
 const PDF_UPLOAD_MAX_ATTEMPTS = 3;
@@ -328,26 +334,16 @@ function uploadPdfViaBackend(
   onRetry?: (attempt: number, maxAttempts: number) => void,
 ): Promise<Design> {
   return (async () => {
-    const fileDataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(new Error("Không đọc được file PDF."));
-      reader.readAsDataURL(file);
-    });
-
-    // file.type trên iPhone (nhất là file iCloud) có thể rỗng hoặc sai nên
-    // MIME trong data URL không đáng tin — ép lại tiền tố PDF, giữ nguyên
-    // phần base64. File đã được xác nhận là PDF ở handlePdfFile.
-    const normalizedFileDataUrl = `data:application/pdf;base64,${fileDataUrl.slice(fileDataUrl.indexOf(",") + 1)}`;
-    // Payload dựng 1 lần duy nhất, mọi lần thử lại gửi lại đúng chuỗi này.
-    const payload = JSON.stringify({ slot, fileName: file.name, fileDataUrl: normalizedFileDataUrl });
+    // URL dựng 1 lần duy nhất (slot + fileName đã encode), mọi lần thử lại
+    // gửi lại đúng URL này với đúng đối tượng File.
+    const uploadUrl = `${API_URL}/designs/${designId}/pdf?slot=${slot}&fileName=${encodeURIComponent(file.name)}`;
 
     for (let attempt = 1; attempt <= PDF_UPLOAD_MAX_ATTEMPTS; attempt += 1) {
       try {
         return await new Promise<Design>((resolve, reject) => {
           const xhr = new XMLHttpRequest();
-          xhr.open("POST", `${API_URL}/designs/${designId}/pdf`);
-          xhr.setRequestHeader("Content-Type", "application/json");
+          xhr.open("POST", uploadUrl);
+          xhr.setRequestHeader("Content-Type", "application/pdf");
           xhr.setRequestHeader("x-admin-key", getAdminKey());
           xhr.upload.onprogress = (event) => {
             if (event.lengthComputable && onProgress) onProgress(Math.round((event.loaded / event.total) * 100));
@@ -375,7 +371,8 @@ function uploadPdfViaBackend(
             error.isNetworkError = true;
             reject(error);
           };
-          xhr.send(payload);
+          // Gửi trực tiếp File làm body nhị phân thô — không base64, không JSON.
+          xhr.send(file);
         });
       } catch (error) {
         const isNetworkError =
