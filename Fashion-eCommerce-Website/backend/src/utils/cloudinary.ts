@@ -1,4 +1,8 @@
 import { v2 as cloudinary } from "cloudinary";
+import { promises as fs } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as crypto from "node:crypto";
 import { prisma } from "../config/prisma";
 
 // Cấu hình Cloudinary sử dụng biến môi trường
@@ -115,28 +119,56 @@ export async function uploadToCloudinary(imageStr: string): Promise<string> {
  * Khác uploadToCloudinary (nuốt lỗi, trả lại input khi lỗi), hàm này THROW lỗi
  * rõ ràng khi Cloudinary lỗi hoặc không trả secure_url — caller phải bắt và
  * trả 502, TUYỆT ĐỐI không lưu URL khi chưa chắc file tồn tại trên Cloudinary.
+ *
+ * Up theo từng phần (chunked) bằng upload_large: upload 1 lần của Cloudinary
+ * giới hạn 10 MB, file PDF tới 20 MB sẽ bị từ chối ("File size too large").
+ * upload_large không chắc nhận data URL base64 nên helper giải mã ra Buffer,
+ * ghi file tạm duy nhất trong os.tmpdir() rồi up từ đường dẫn file tạm, và
+ * XÓA file tạm trong finally (kể cả khi up lỗi) để không rò rỉ đĩa.
+ * Lỗi trả về đã dịch sang tiếng Việt ngắn gọn, không lộ message kỹ thuật.
  */
+const PDF_CHUNK_SIZE = 6 * 1024 * 1024; // 6 MB / phần
 export async function uploadPdfDataUrl(fileDataUrl: string): Promise<{ secure_url: string; bytes: number }> {
   if (!fileDataUrl || typeof fileDataUrl !== "string") {
     throw new Error("Thiếu dữ liệu file PDF.");
   }
-  let result;
+  const base64MarkerIndex = fileDataUrl.indexOf(";base64,");
+  if (base64MarkerIndex === -1) {
+    throw new Error("Dữ liệu file PDF không đúng định dạng base64.");
+  }
+  const buffer = Buffer.from(fileDataUrl.slice(base64MarkerIndex + ";base64,".length), "base64");
+  if (buffer.length === 0) {
+    throw new Error("Thiếu dữ liệu file PDF.");
+  }
+  const tmpPath = path.join(os.tmpdir(), `madmad-pdf-${crypto.randomUUID()}.pdf`);
   try {
-    result = await cloudinary.uploader.upload(fileDataUrl, {
-      folder: "madmad-designs",
-      resource_type: "raw",
-    });
-  } catch (error: any) {
-    // Chỉ lộ message lỗi của Cloudinary, không lộ secret.
-    throw new Error(`Cloudinary upload thất bại: ${error?.message || String(error)}`);
+    await fs.writeFile(tmpPath, buffer);
+    let result;
+    try {
+      result = await cloudinary.uploader.upload_large(tmpPath, {
+        folder: "madmad-designs",
+        resource_type: "raw",
+        chunk_size: PDF_CHUNK_SIZE,
+      });
+    } catch (error: any) {
+      // Dịch lỗi Cloudinary sang tiếng Việt, không lộ message kỹ thuật.
+      const rawMessage = String(error?.message || error || "");
+      if (/file size too large/i.test(rawMessage)) {
+        throw new Error("File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại.");
+      }
+      throw new Error("Cloudinary không lưu được file, vui lòng thử lại.");
+    }
+    if (!result || typeof result.secure_url !== "string" || !result.secure_url) {
+      throw new Error("Cloudinary không lưu được file, vui lòng thử lại.");
+    }
+    return {
+      secure_url: result.secure_url,
+      bytes: typeof result.bytes === "number" ? result.bytes : 0,
+    };
+  } finally {
+    // Luôn dọn file tạm, kể cả khi ghi file hoặc up lỗi.
+    await fs.unlink(tmpPath).catch(() => {});
   }
-  if (!result || typeof result.secure_url !== "string" || !result.secure_url) {
-    throw new Error("Cloudinary không trả về secure_url.");
-  }
-  return {
-    secure_url: result.secure_url,
-    bytes: typeof result.bytes === "number" ? result.bytes : 0,
-  };
 }
 
 

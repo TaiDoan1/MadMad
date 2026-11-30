@@ -455,14 +455,26 @@ router.post("/:id/pdf", requireAdminAuth, async (req, res, next) => {
 
     const name = typeof fileName === "string" && fileName.trim() ? fileName.trim() : "file.pdf";
 
-    // Up qua backend bằng SDK; lỗi Cloudinary -> 502 với message của Cloudinary.
+    // Up qua backend bằng SDK; lỗi Cloudinary -> 502, message tiếng Việt
+    // ngắn gọn (helper đã dịch; đây là lưới an toàn nếu message tiếng Anh
+    // kỹ thuật lọt qua — không dịch 2 lần, message Việt giữ nguyên).
     let uploaded: { secure_url: string; bytes: number };
     try {
       uploaded = await uploadPdfDataUrl(normalizedFileDataUrl);
     } catch (error: any) {
+      const rawMessage = String(error?.message || "");
+      let message = "Cloudinary không lưu được file, vui lòng thử lại.";
+      if (/file size too large/i.test(rawMessage)) {
+        message = "File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại.";
+      } else if (
+        rawMessage === "File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại." ||
+        rawMessage === "Cloudinary không lưu được file, vui lòng thử lại."
+      ) {
+        message = rawMessage;
+      }
       return res.status(502).json({
         success: false,
-        message: error?.message || "Cloudinary không lưu được file, vui lòng thử lại.",
+        message,
       });
     }
 
