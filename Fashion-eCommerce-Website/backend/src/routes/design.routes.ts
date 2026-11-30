@@ -591,6 +591,8 @@ function cleanupStaleChunkDirs(): void {
 }
 
 // POST /api/designs/:id/pdf-chunk — Nhận 1 phần của file PDF lớn.
+// Ghi chú: commit này chỉ thêm dòng chú thích để Railway deploy lại backend
+// sau khi bản 027ca1c8 bị kẹt (frontend đã lên, backend chưa restart).
 // Query: ?uploadId=<uuid>&chunkIndex=<0-based>&totalChunks=<n>&slot=...&fileName=...
 // Header: Content-Type: application/octet-stream. Body = bytes thô của phần.
 // Chỉ ghi đĩa + meta, KHÔNG chạm Cloudinary, KHÔNG chạm DB (trừ kiểm tra
