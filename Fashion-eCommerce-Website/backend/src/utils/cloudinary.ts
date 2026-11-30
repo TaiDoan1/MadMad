@@ -1,4 +1,4 @@
-import { v2 as cloudinary } from "cloudinary";
+import { v2 as cloudinary, type UploadApiResponse } from "cloudinary";
 import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -156,11 +156,15 @@ export async function uploadPdfFile(tmpPath: string): Promise<{ secure_url: stri
       );
     });
     const result = await Promise.race([
+      // upload_large KHÔNG truyền callback nên lúc chạy luôn trả Promise;
+      // nhưng kiểu của SDK khai Promise<UploadApiResponse> | UploadStream
+      // (trả stream khi có callback) nên ép kiểu để tsc (build Railway)
+      // không báo result không có secure_url/bytes. Không đổi hành vi lúc chạy.
       cloudinary.uploader.upload_large(tmpPath, {
         folder: "madmad-designs",
         resource_type: "raw",
         chunk_size: PDF_CHUNK_SIZE,
-      }),
+      }) as Promise<UploadApiResponse>,
       timeoutPromise,
     ]);
     if (!result || typeof result.secure_url !== "string" || !result.secure_url) {
