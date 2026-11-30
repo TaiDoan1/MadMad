@@ -470,14 +470,21 @@ router.post(
       uploaded = await uploadPdfDataUrl(normalizedFileDataUrl);
     } catch (error: any) {
       const rawMessage = String(error?.message || "");
-      let message = "Cloudinary không lưu được file, vui lòng thử lại.";
+      let message: string;
       if (/file size too large/i.test(rawMessage)) {
         message = "File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại.";
       } else if (
-        rawMessage === "File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại." ||
-        rawMessage === "Cloudinary không lưu được file, vui lòng thử lại."
+        // Giữ nguyên message đã dịch rõ của helper (timeout / Cloudinary từ
+        // chối kèm lý do / file quá lớn) — không dịch 2 lần, không nuốt lý do.
+        rawMessage.startsWith("Up lên Cloudinary quá lâu") ||
+        rawMessage.startsWith("Cloudinary không lưu được file") ||
+        rawMessage.startsWith("File quá lớn")
       ) {
         message = rawMessage;
+      } else {
+        // Lỗi lạ chưa gặp: kèm lý do gốc để chẩn đoán được (không còn câu cũ không lý do).
+        const reason = rawMessage ? rawMessage.slice(0, 200) : "lỗi không xác định";
+        message = `Cloudinary không lưu được file (${reason}), vui lòng thử lại.`;
       }
       return res.status(502).json({
         success: false,
@@ -489,7 +496,7 @@ router.post(
     if (!uploaded.secure_url || uploaded.bytes <= 0) {
       return res.status(502).json({
         success: false,
-        message: "Cloudinary không lưu được file, vui lòng thử lại.",
+        message: "Cloudinary không lưu được file (không nhận được thông tin file trả về), vui lòng thử lại.",
       });
     }
 
@@ -760,7 +767,7 @@ router.post("/:id/pdf-complete", requireAdminAuth, async (req, res, next) => {
       uploaded = await uploadPdfFile(mergedTmpPath);
     } catch (error: any) {
       const rawMessage = String(error?.message || "");
-      let message = "Cloudinary không lưu được file, vui lòng thử lại.";
+      let message: string;
       if (/file size too large/i.test(rawMessage)) {
         message = "File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại.";
       } else if (
@@ -772,6 +779,10 @@ router.post("/:id/pdf-complete", requireAdminAuth, async (req, res, next) => {
         rawMessage.startsWith("File quá lớn")
       ) {
         message = rawMessage;
+      } else {
+        // Lỗi lạ chưa gặp: kèm lý do gốc để chẩn đoán được (không còn câu cũ không lý do).
+        const reason = rawMessage ? rawMessage.slice(0, 200) : "lỗi không xác định";
+        message = `Cloudinary không lưu được file (${reason}), vui lòng thử lại.`;
       }
       return res.status(502).json({ success: false, message });
     }
@@ -780,7 +791,7 @@ router.post("/:id/pdf-complete", requireAdminAuth, async (req, res, next) => {
     if (!uploaded.secure_url || uploaded.bytes <= 0) {
       return res.status(502).json({
         success: false,
-        message: "Cloudinary không lưu được file, vui lòng thử lại.",
+        message: "Cloudinary không lưu được file (không nhận được thông tin file trả về), vui lòng thử lại.",
       });
     }
 

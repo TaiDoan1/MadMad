@@ -181,7 +181,8 @@ export async function uploadPdfFile(tmpPath: string): Promise<{ secure_url: stri
     });
     const result = await Promise.race([uploadPromise, timeoutPromise]);
     if (!result || typeof result.secure_url !== "string" || !result.secure_url) {
-      throw new Error("Cloudinary không lưu được file, vui lòng thử lại.");
+      // Có lý do rõ ràng (không dùng câu cũ không lý do) để lần sau chẩn đoán được.
+      throw new Error("Cloudinary không lưu được file (không nhận được đường dẫn file trả về), vui lòng thử lại.");
     }
     return {
       secure_url: result.secure_url,
@@ -198,10 +199,11 @@ export async function uploadPdfFile(tmpPath: string): Promise<{ secure_url: stri
       throw new Error("File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại.");
     }
     if (
-      rawMessage === "File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại." ||
-      rawMessage === "Up lên Cloudinary quá lâu (quá 50 giây), vui lòng thử lại." ||
-      rawMessage === "Cloudinary không lưu được file, vui lòng thử lại."
+      rawMessage.startsWith("File quá lớn") ||
+      rawMessage.startsWith("Up lên Cloudinary quá lâu") ||
+      rawMessage.startsWith("Cloudinary không lưu được file")
     ) {
+      // Message đã có lý do rõ ràng — giữ nguyên, không dịch 2 lần.
       throw error;
     }
     // Lỗi thật từ Cloudinary: kèm lý do ngắn gọn để phân biệt với timeout.
@@ -228,28 +230,13 @@ export async function uploadPdfDataUrl(fileDataUrl: string): Promise<{ secure_ur
   const tmpPath = path.join(os.tmpdir(), `madmad-pdf-${crypto.randomUUID()}.pdf`);
   try {
     await fs.writeFile(tmpPath, buffer);
-    let result;
-    try {
-      result = await cloudinary.uploader.upload_large(tmpPath, {
-        folder: "madmad-designs",
-        resource_type: "raw",
-        chunk_size: PDF_CHUNK_SIZE,
-      });
-    } catch (error: any) {
-      // Dịch lỗi Cloudinary sang tiếng Việt, không lộ message kỹ thuật.
-      const rawMessage = String(error?.message || error || "");
-      if (/file size too large/i.test(rawMessage)) {
-        throw new Error("File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại.");
-      }
-      throw new Error("Cloudinary không lưu được file, vui lòng thử lại.");
-    }
-    if (!result || typeof result.secure_url !== "string" || !result.secure_url) {
-      throw new Error("Cloudinary không lưu được file, vui lòng thử lại.");
-    }
-    return {
-      secure_url: result.secure_url,
-      bytes: typeof result.bytes === "number" ? result.bytes : 0,
-    };
+    // Dùng chung uploadPdfFile (đã sửa lỗi stream bằng callback + lưới
+    // timeout 50 giây + message lỗi có lý do). Helper cũ await trực tiếp
+    // upload_large (trả stream, không phải Promise) nên secure_url luôn
+    // undefined và mọi file đều lỗi câu cũ — trong khi trình duyệt của Tài
+    // có thể vẫn chạy frontend cũ (cache) nên vẫn đi qua endpoint đơn này.
+    // Lỗi từ uploadPdfFile đã dịch rõ, truyền thẳng lên, không dịch lại.
+    return await uploadPdfFile(tmpPath);
   } finally {
     // Luôn dọn file tạm, kể cả khi ghi file hoặc up lỗi.
     await fs.unlink(tmpPath).catch(() => {});
