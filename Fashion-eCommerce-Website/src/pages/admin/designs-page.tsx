@@ -5,6 +5,10 @@
 // 14,6 MB thay vì 19,5 MB nên request ngắn hơn, đỡ vượt timeout 60 giây
 // của iOS); backend up lên Cloudinary (folder madmad-designs), kiểm chứng file
 // tồn tại rồi mới lưu URL về database và trả lại bản ghi đã cập nhật.
+// File > 4 MB: up từng phần 2 MB qua POST /api/designs/:id/pdf-chunk rồi
+// POST /api/designs/:id/pdf-complete để backend ghép lại (xem
+// uploadPdfChunked) — mỗi request chỉ vài giây nên không chạm timeout
+// 60 giây của iOS nữa; file <= 4 MB vẫn dùng endpoint đơn cũ.
 // Xem PDF: render ngay trong trang bằng Mozilla PDF.js nạp động từ CDN
 // (pdfjs-dist 3.11.174), dùng đúng pdf.url gốc trên Cloudinary — KHÔNG thêm
 // đuôi .pdf (thêm .pdf vào URL raw của Cloudinary có thể trả 401).
@@ -387,6 +391,179 @@ function uploadPdfViaBackend(
         // mới, chờ 1 giây cho mạng hồi rồi mới gửi lại.
         onRetry?.(attempt + 1, PDF_UPLOAD_MAX_ATTEMPTS);
         onProgress?.(0);
+        await new Promise((resolve) => setTimeout(resolve, PDF_UPLOAD_RETRY_DELAY_MS));
+      }
+    }
+    throw new Error(PDF_UPLOAD_NETWORK_ERROR_MESSAGE);
+  })();
+}
+
+// Up PDF LỚN theo từng phần (30/11/2026): file > 4 MB chia thành các phần
+// 2 MB, mỗi phần là 1 request ngắn tới POST /api/designs/:id/pdf-chunk
+// (query uploadId + chunkIndex 0-based + totalChunks + slot + fileName,
+// header application/octet-stream, body là bytes thô của phần), gửi nối
+// tiếp từng phần bằng XHR để báo tiến trình; đủ phần thì gọi
+// POST /api/designs/:id/pdf-complete {uploadId, slot, fileName} để backend
+// ghép lại, up Cloudinary và trả bản ghi đã cập nhật như endpoint đơn cũ.
+// Lý do: 1 request up cả file 14,6 MB (body + server up Cloudinary + lưu
+// DB) vượt timeout 60 giây mặc định của iOS -> mất kết nối ở 100%; mỗi
+// phần 2 MB chỉ mất vài giây nên không chạm timeout. Chỉ lỗi mạng mới thử
+// lại, tối đa 3 lần cho MỖI phần (và 3 lần cho bước complete — complete
+// an toàn vì server ghi đè cùng slot); lỗi backend (4xx/5xx kèm message)
+// reject ngay, KHÔNG thử lại. KHÔNG đặt xhr.timeout.
+// Ngưỡng 4 MB: file <= 4 MB vẫn dùng uploadPdfViaBackend (luồng đơn cũ,
+// giữ nguyên) vì 1 request ngắn đã đủ nhanh.
+const PDF_CHUNK_SIZE = 2 * 1024 * 1024;
+const PDF_CHUNKED_THRESHOLD = 4 * 1024 * 1024;
+const PDF_CHUNK_MAX_ATTEMPTS = 3;
+
+// Thông tin báo ra ngoài khi 1 phần (hoặc bước hoàn tất) bị mất mạng và
+// sắp thử lại: đang ở phần mấy (0-based) / tổng số phần, lần thử sắp chạy
+// (2, rồi 3). phase "complete" = bước ghép file cuối, lúc đó chunkIndex
+// không có ý nghĩa (đặt -1) vì mọi phần đã lên đủ.
+export type PdfChunkRetryInfo = {
+  chunkIndex: number;
+  totalChunks: number;
+  attempt: number;
+  maxAttempts: number;
+  phase: "chunk" | "complete";
+};
+
+function createChunkUploadId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  // Fallback cho trình duyệt cũ không có crypto.randomUUID — tự tạo UUID v4
+  // đúng định dạng (backend chỉ chấp nhận UUID) bằng crypto.getRandomValues.
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+  bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// Gửi 1 phần PDF (1 lần thử duy nhất). Resolve khi backend trả success,
+// reject với lỗi mạng (đánh dấu isNetworkError) khi xhr.onerror, reject
+// với message của backend khi status 4xx/5xx.
+function sendPdfChunk(
+  chunkUrl: string,
+  chunk: Blob,
+  onChunkProgress: (loaded: number) => void,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", chunkUrl);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.setRequestHeader("x-admin-key", getAdminKey());
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onChunkProgress(event.loaded);
+    };
+    xhr.onload = () => {
+      try {
+        const res = JSON.parse(xhr.responseText) as { success?: boolean; message?: string };
+        if (xhr.status >= 200 && xhr.status < 300 && res.success) {
+          resolve();
+        } else {
+          // Lỗi backend: reject ngay, vòng lặp ngoài KHÔNG thử lại.
+          reject(new Error(res.message || "Tải file PDF thất bại."));
+        }
+      } catch {
+        reject(new Error("Tải file PDF thất bại."));
+      }
+    };
+    // Chỉ lỗi mạng mới đánh dấu để thử lại; lỗi backend đi qua onload.
+    xhr.onerror = () => {
+      const error = new Error(PDF_UPLOAD_NETWORK_ERROR_MESSAGE) as Error & { isNetworkError?: boolean };
+      error.isNetworkError = true;
+      reject(error);
+    };
+    xhr.send(chunk);
+  });
+}
+
+function uploadPdfChunked(
+  designId: string,
+  slot: DesignPdfSlot,
+  file: File,
+  onProgress?: (percent: number) => void,
+  onRetry?: (info: PdfChunkRetryInfo) => void,
+  onStatus?: (note: string) => void,
+): Promise<Design> {
+  return (async () => {
+    const uploadId = createChunkUploadId();
+    const totalChunks = Math.ceil(file.size / PDF_CHUNK_SIZE);
+    let uploadedBytes = 0;
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      const start = chunkIndex * PDF_CHUNK_SIZE;
+      const end = Math.min(start + PDF_CHUNK_SIZE, file.size);
+      const chunk = file.slice(start, end);
+      const chunkUrl =
+        `${API_URL}/designs/${designId}/pdf-chunk` +
+        `?uploadId=${encodeURIComponent(uploadId)}` +
+        `&chunkIndex=${chunkIndex}&totalChunks=${totalChunks}` +
+        `&slot=${slot}&fileName=${encodeURIComponent(file.name)}`;
+      onStatus?.(`Đang tải lên phần ${chunkIndex + 1}/${totalChunks}…`);
+
+      for (let attempt = 1; attempt <= PDF_CHUNK_MAX_ATTEMPTS; attempt += 1) {
+        try {
+          await sendPdfChunk(chunkUrl, chunk, (loaded) => {
+            // Tiến trình tổng = bytes các phần trước + bytes phần đang gửi.
+            onProgress?.(Math.round(((uploadedBytes + loaded) / file.size) * 100));
+          });
+          break;
+        } catch (error) {
+          const isNetworkError =
+            error instanceof Error && (error as Error & { isNetworkError?: boolean }).isNetworkError === true;
+          if (!isNetworkError || attempt >= PDF_CHUNK_MAX_ATTEMPTS) {
+            // Hết lượt thử mà vẫn lỗi mạng -> message cuối nói rõ nguyên
+            // nhân + cách xử lý; lỗi backend giữ nguyên message backend.
+            if (isNetworkError) throw new Error(PDF_UPLOAD_NETWORK_ERROR_MESSAGE);
+            throw error;
+          }
+          // Báo ra ngoài lần thử sắp chạy (2, rồi 3), chờ 1 giây cho mạng
+          // hồi rồi gửi lại đúng phần này (không gửi lại từ đầu).
+          onRetry?.({ chunkIndex, totalChunks, attempt: attempt + 1, maxAttempts: PDF_CHUNK_MAX_ATTEMPTS, phase: "chunk" });
+          await new Promise((resolve) => setTimeout(resolve, PDF_UPLOAD_RETRY_DELAY_MS));
+        }
+      }
+      // Phần này đã lên đủ: cộng trọn phần vào tiến trình tổng.
+      uploadedBytes += chunk.size;
+      onProgress?.(Math.round((uploadedBytes / file.size) * 100));
+    }
+
+    // Đủ phần: nhờ backend ghép lại + up Cloudinary + lưu DB. Bước này
+    // có thể mất vài giây (up Cloudinary) nên hiện "Đang xử lý file…",
+    // giữ % ở 100. Chỉ lỗi mạng mới thử lại (gửi lại cùng uploadId thì
+    // server ghi đè cùng slot nên an toàn); lỗi backend reject ngay.
+    onStatus?.("Đang xử lý file…");
+    for (let attempt = 1; attempt <= PDF_CHUNK_MAX_ATTEMPTS; attempt += 1) {
+      try {
+        const res = await apiRequest<Record<string, unknown>>(`/designs/${designId}/pdf-complete`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ uploadId, slot, fileName: file.name }),
+        });
+        // Backend trả envelope { success, data: {...} } như endpoint đơn
+        // cũ — bóc res.data trước khi normalize.
+        const raw = res as Record<string, unknown>;
+        const record = (raw?.data ?? (raw?.id ? raw : undefined)) as Record<string, unknown> | undefined;
+        if (record && record.id) return normalizeDesign(record);
+        throw new Error(typeof raw?.message === "string" ? raw.message : "Tải file PDF thất bại.");
+      } catch (error) {
+        // fetch chỉ throw TypeError khi lỗi mạng (mất kết nối / timeout);
+        // lỗi backend đi qua apiRequest đã kèm message -> không thử lại.
+        const isNetworkError = error instanceof TypeError;
+        if (!isNetworkError || attempt >= PDF_CHUNK_MAX_ATTEMPTS) {
+          if (isNetworkError) throw new Error(PDF_UPLOAD_NETWORK_ERROR_MESSAGE);
+          throw error;
+        }
+        onRetry?.({ chunkIndex: -1, totalChunks, attempt: attempt + 1, maxAttempts: PDF_CHUNK_MAX_ATTEMPTS, phase: "complete" });
         await new Promise((resolve) => setTimeout(resolve, PDF_UPLOAD_RETRY_DELAY_MS));
       }
     }
@@ -967,12 +1144,30 @@ export function AdminDesignsPage() {
       setUploadNote("");
       try {
         // Backend đã lưu file + tính status rồi, chỉ áp dụng bản ghi trả về.
-        // onRetry: mất mạng thì uploadPdfViaBackend tự thử lại (tối đa 3
-        // lần), mỗi lần báo ra đây để hiện ghi chú; % reset về 0 theo XHR
-        // mới là bình thường, ghi chú giải thích cho người up hiểu.
-        const updated = await uploadPdfViaBackend(design.id, slot, file, setUploadProgress, (attempt, maxAttempts) =>
-          setUploadNote(`Mất kết nối, đang thử lại lần ${attempt}/${maxAttempts}…`),
-        );
+        // File > 4 MB: up từng phần 2 MB (uploadPdfChunked) để mỗi request
+        // ngắn, không vượt timeout 60 giây của iOS; file nhỏ hơn vẫn dùng
+        // luồng đơn cũ (uploadPdfViaBackend). Cả 2 đều tự thử lại khi mất
+        // mạng (tối đa 3 lần), mỗi lần báo ra đây để hiện ghi chú.
+        // onStatus của luồng từng phần: "Đang tải lên phần X/Y…" rồi
+        // "Đang xử lý file…" lúc chờ backend ghép file.
+        const updated =
+          file.size > PDF_CHUNKED_THRESHOLD
+            ? await uploadPdfChunked(
+                design.id,
+                slot,
+                file,
+                setUploadProgress,
+                (info) =>
+                  setUploadNote(
+                    info.phase === "complete"
+                      ? `Mất kết nối lúc xử lý file, đang thử lại lần ${info.attempt}/${info.maxAttempts}…`
+                      : `Mất kết nối ở phần ${info.chunkIndex + 1}/${info.totalChunks}, đang thử lại lần ${info.attempt}/${info.maxAttempts}…`,
+                  ),
+                setUploadNote,
+              )
+            : await uploadPdfViaBackend(design.id, slot, file, setUploadProgress, (attempt, maxAttempts) =>
+                setUploadNote(`Mất kết nối, đang thử lại lần ${attempt}/${maxAttempts}…`),
+              );
         applyDesignUpdate(updated);
         const pdfCount = countPdfs(updated);
         showToast(

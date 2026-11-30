@@ -128,6 +128,65 @@ export async function uploadToCloudinary(imageStr: string): Promise<string> {
  * Lỗi trả về đã dịch sang tiếng Việt ngắn gọn, không lộ message kỹ thuật.
  */
 const PDF_CHUNK_SIZE = 6 * 1024 * 1024; // 6 MB / phần
+const PDF_UPLOAD_TIMEOUT_MS = 50 * 1000; // 50 giây — ngắn hơn timeout 60 giây mặc định của iOS
+
+/**
+ * Upload 1 file PDF ĐÃ NẰM TRÊN ĐĨA (đường dẫn file tạm) lên Cloudinary.
+ * Dùng cho luồng up từng phần: endpoint pdf-complete ghép các phần thành 1
+ * file tạm rồi gọi hàm này — tránh vòng base64 thừa của uploadPdfDataUrl.
+ * KHÔNG xóa file tạm: caller tự dọn trong finally của mình.
+ *
+ * LƯỚI AN TOÀN TIMEOUT: bọc upload_large trong Promise.race với timeout
+ * 50 giây. Nếu upload_large treo thật (chưa từng chứng minh thành công
+ * đầu-cuối ngoài production), server vẫn trả lời lỗi rõ ràng thay vì treo
+ * mãi tới khi iOS cắt kết nối. Lưu ý: timeout chỉ dừng việc CHỜ ở server,
+ * request upload_large nền (nếu có) vẫn có thể chạy tiếp trên Cloudinary.
+ * Lỗi trả về đã dịch sang tiếng Việt ngắn gọn, giống uploadPdfDataUrl.
+ */
+export async function uploadPdfFile(tmpPath: string): Promise<{ secure_url: string; bytes: number }> {
+  if (!tmpPath || typeof tmpPath !== "string") {
+    throw new Error("Thiếu đường dẫn file PDF.");
+  }
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(
+        () => reject(new Error("Cloudinary không lưu được file, vui lòng thử lại.")),
+        PDF_UPLOAD_TIMEOUT_MS
+      );
+    });
+    const result = await Promise.race([
+      cloudinary.uploader.upload_large(tmpPath, {
+        folder: "madmad-designs",
+        resource_type: "raw",
+        chunk_size: PDF_CHUNK_SIZE,
+      }),
+      timeoutPromise,
+    ]);
+    if (!result || typeof result.secure_url !== "string" || !result.secure_url) {
+      throw new Error("Cloudinary không lưu được file, vui lòng thử lại.");
+    }
+    return {
+      secure_url: result.secure_url,
+      bytes: typeof result.bytes === "number" ? result.bytes : 0,
+    };
+  } catch (error: any) {
+    const rawMessage = String(error?.message || error || "");
+    if (/file size too large/i.test(rawMessage)) {
+      throw new Error("File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại.");
+    }
+    if (
+      rawMessage === "File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại." ||
+      rawMessage === "Cloudinary không lưu được file, vui lòng thử lại."
+    ) {
+      throw error;
+    }
+    throw new Error("Cloudinary không lưu được file, vui lòng thử lại.");
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+  }
+}
+
 export async function uploadPdfDataUrl(fileDataUrl: string): Promise<{ secure_url: string; bytes: number }> {
   if (!fileDataUrl || typeof fileDataUrl !== "string") {
     throw new Error("Thiếu dữ liệu file PDF.");
