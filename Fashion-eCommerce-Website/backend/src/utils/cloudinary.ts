@@ -149,24 +149,37 @@ export async function uploadPdfFile(tmpPath: string): Promise<{ secure_url: stri
   }
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   try {
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutId = setTimeout(
-        () => reject(new Error("Cloudinary không lưu được file, vui lòng thử lại.")),
-        PDF_UPLOAD_TIMEOUT_MS
+    // CHÚ Ý — upload_large với file local TRẢ VỀ STREAM, KHÔNG PHẢI Promise
+    // (SDK Cloudinary v2: chỉ URL remote mới trả Promise; file local trả
+    // UploadStream). await trực tiếp sẽ nhận ngay stream, secure_url
+    // undefined, luôn lỗi "Cloudinary không lưu được file" dù up nền vẫn
+    // đang chạy — đây chính là lỗi Tài gặp 13:29 (đã kiểm chứng bằng test
+    // thật với SDK: upload_large trả Chunkable stream, await trả lại chính
+    // stream đó, secure_url undefined). Phải truyền callback rồi bọc thành
+    // Promise thì mới nhận được kết quả (callback đã kiểm chứng là có chạy).
+    const uploadPromise = new Promise<UploadApiResponse>((resolve, reject) => {
+      cloudinary.uploader.upload_large(
+        tmpPath,
+        {
+          folder: "madmad-designs",
+          resource_type: "raw",
+          chunk_size: PDF_CHUNK_SIZE,
+        },
+        (error, result) => {
+          if (error) {
+            reject(error);
+          } else if (!result) {
+            reject(new Error("Cloudinary không trả kết quả."));
+          } else {
+            resolve(result);
+          }
+        }
       );
     });
-    const result = await Promise.race([
-      // upload_large KHÔNG truyền callback nên lúc chạy luôn trả Promise;
-      // nhưng kiểu của SDK khai Promise<UploadApiResponse> | UploadStream
-      // (trả stream khi có callback) nên ép kiểu để tsc (build Railway)
-      // không báo result không có secure_url/bytes. Không đổi hành vi lúc chạy.
-      cloudinary.uploader.upload_large(tmpPath, {
-        folder: "madmad-designs",
-        resource_type: "raw",
-        chunk_size: PDF_CHUNK_SIZE,
-      }) as Promise<UploadApiResponse>,
-      timeoutPromise,
-    ]);
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => reject(new Error("UPLOAD_TIMEOUT")), PDF_UPLOAD_TIMEOUT_MS);
+    });
+    const result = await Promise.race([uploadPromise, timeoutPromise]);
     if (!result || typeof result.secure_url !== "string" || !result.secure_url) {
       throw new Error("Cloudinary không lưu được file, vui lòng thử lại.");
     }
@@ -176,16 +189,25 @@ export async function uploadPdfFile(tmpPath: string): Promise<{ secure_url: stri
     };
   } catch (error: any) {
     const rawMessage = String(error?.message || error || "");
+    // Timeout là 1 nguyên nhân RIÊNG, báo rõ để phân biệt với Cloudinary
+    // từ chối thật (trước đây cả 2 đều chung 1 câu nên không chẩn đoán được).
+    if (rawMessage === "UPLOAD_TIMEOUT") {
+      throw new Error("Up lên Cloudinary quá lâu (quá 50 giây), vui lòng thử lại.");
+    }
     if (/file size too large/i.test(rawMessage)) {
       throw new Error("File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại.");
     }
     if (
       rawMessage === "File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại." ||
+      rawMessage === "Up lên Cloudinary quá lâu (quá 50 giây), vui lòng thử lại." ||
       rawMessage === "Cloudinary không lưu được file, vui lòng thử lại."
     ) {
       throw error;
     }
-    throw new Error("Cloudinary không lưu được file, vui lòng thử lại.");
+    // Lỗi thật từ Cloudinary: kèm lý do ngắn gọn để phân biệt với timeout.
+    // Message của Cloudinary chỉ nêu lý do lỗi, không chứa secret.
+    const reason = rawMessage.slice(0, 200);
+    throw new Error(`Cloudinary không lưu được file (${reason}), vui lòng thử lại.`);
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
   }

@@ -764,8 +764,12 @@ router.post("/:id/pdf-complete", requireAdminAuth, async (req, res, next) => {
       if (/file size too large/i.test(rawMessage)) {
         message = "File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại.";
       } else if (
-        rawMessage === "File quá lớn, vui lòng nén file xuống dưới 20MB rồi thử lại." ||
-        rawMessage === "Cloudinary không lưu được file, vui lòng thử lại."
+        // Giữ nguyên message đã dịch rõ của helper: timeout quá 50 giây,
+        // Cloudinary từ chối kèm lý do, file quá lớn — để phân biệt được
+        // nguyên nhân thật thay vì chung 1 câu.
+        rawMessage.startsWith("Up lên Cloudinary quá lâu") ||
+        rawMessage.startsWith("Cloudinary không lưu được file") ||
+        rawMessage.startsWith("File quá lớn")
       ) {
         message = rawMessage;
       }
